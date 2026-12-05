@@ -1,0 +1,54 @@
+# Production Incident Log (Anonymized / Redacted)
+# Scope: OAuth 2.0 / OIDC Token Refresh Race Conditions & Rotation Failures
+# Sanitization: Usernames, emails, IP addresses, and full JWT payloads removed.
+
+================================================================================
+INCIDENT 1: Concurrent 401 Storm & Single-Use Refresh Token Reuse Revocation
+Date: 2026-11-18T14:22:10Z | User: usr_89a21f | Session: sess_3c91a4 | Token Family: fam_7d02e8
+================================================================================
+
+2026-11-18T14:22:10.101Z INFO  [web-client]   req_id=req_101 method=GET path=/api/v1/profile auth="Bearer=tok_gen_01" client_ip=[REDACTED]
+2026-11-18T14:22:10.102Z INFO  [web-client]   req_id=req_102 method=GET path=/api/v1/workspace/settings auth="Bearer=tok_gen_01" client_ip=[REDACTED]
+2026-11-18T14:22:10.102Z INFO  [web-client]   req_id=req_103 method=GET path=/api/v1/notifications?unread=true auth="Bearer=tok_gen_01" client_ip=[REDACTED]
+2026-11-18T14:22:10.103Z INFO  [web-client]   req_id=req_104 method=GET path=/api/v1/analytics/overview auth="Bearer=tok_gen_01" client_ip=[REDACTED]
+2026-11-18T14:22:10.104Z INFO  [web-client]   req_id=req_105 method=GET path=/api/v1/projects/recent auth="Bearer=tok_gen_01" client_ip=[REDACTED]
+
+2026-11-18T14:22:10.118Z WARN  [api-gateway]  req_id=req_101 status=401 reason="token_expired" Bearer=tok_gen_01 user=usr_89a21f
+2026-11-18T14:22:10.119Z WARN  [api-gateway]  req_id=req_102 status=401 reason="token_expired" Bearer=tok_gen_01 user=usr_89a21f
+2026-11-18T14:22:10.120Z WARN  [api-gateway]  req_id=req_103 status=401 reason="token_expired" Bearer=tok_gen_01 user=usr_89a21f
+2026-11-18T14:22:10.121Z WARN  [api-gateway]  req_id=req_105 status=401 reason="token_expired" Bearer=tok_gen_01 user=usr_89a21f
+
+2026-11-18T14:22:10.122Z INFO  [auth-client]  interceptor=AuthInterceptor caught_status=401 trigger_req=req_101 action="refreshToken()" refresh_token=rt_gen_01
+2026-11-18T14:22:10.122Z INFO  [auth-client]  interceptor=AuthInterceptor caught_status=401 trigger_req=req_102 action="refreshToken()" refresh_token=rt_gen_01
+2026-11-18T14:22:10.123Z INFO  [auth-client]  interceptor=AuthInterceptor caught_status=401 trigger_req=req_103 action="refreshToken()" refresh_token=rt_gen_01
+2026-11-18T14:22:10.124Z INFO  [auth-client]  interceptor=AuthInterceptor caught_status=401 trigger_req=req_105 action="refreshToken()" refresh_token=rt_gen_01
+
+2026-11-18T14:22:10.140Z INFO  [oauth-server] grant_type=refresh_token call_id=ref_01 trigger_req=req_101 user=usr_89a21f family=fam_7d02e8 refresh_token=rt_gen_01 status=200 rotated_to=rt_gen_02 access_token=tok_gen_02
+2026-11-18T14:22:10.143Z ERROR [oauth-server] grant_type=refresh_token call_id=ref_02 trigger_req=req_102 user=usr_89a21f family=fam_7d02e8 refresh_token=rt_gen_01 status=400 error="invalid_grant: token_family_revoked" detail="Single-use refresh_token=rt_gen_01 already consumed; revoking token family fam_7d02e8"
+2026-11-18T14:22:10.144Z ERROR [oauth-server] grant_type=refresh_token call_id=ref_03 trigger_req=req_103 user=usr_89a21f family=fam_7d02e8 refresh_token=rt_gen_01 status=400 error="invalid_grant: token_family_revoked" detail="Token family fam_7d02e8 is revoked"
+2026-11-18T14:22:10.145Z ERROR [oauth-server] grant_type=refresh_token call_id=ref_04 trigger_req=req_105 user=usr_89a21f family=fam_7d02e8 refresh_token=rt_gen_01 status=400 error="invalid_grant: token_family_revoked" detail="Token family fam_7d02e8 is revoked"
+
+2026-11-18T14:22:10.146Z INFO  [auth-client]  call_id=ref_01 status=200 updated_tokens access_token=tok_gen_02 refresh_token=rt_gen_02
+2026-11-18T14:22:10.148Z ERROR [auth-client]  call_id=ref_02 status=400 error="invalid_grant: token_family_revoked" action="signOut()" user=usr_89a21f reason="refresh_failed_family_revoked"
+2026-11-18T14:22:10.149Z WARN  [auth-client]  session_terminated user=usr_89a21f session=sess_3c91a4 isAuthenticated=false unexpected_signout=true
+2026-11-18T14:22:10.151Z INFO  [web-client]   req_id=req_101 retry_attempt=1 auth="Bearer=tok_gen_02" status=401 reason="session_revoked"
+
+2026-11-18T14:22:10.214Z WARN  [api-gateway]  req_id=req_104 status=401 reason="token_expired" Bearer=tok_gen_01 user=usr_89a21f note="slow_upstream_response"
+2026-11-18T14:22:10.215Z ERROR [auth-client]  interceptor=AuthInterceptor caught_status=401 trigger_req=req_104 stale_token=tok_gen_01 session_state="signed_out" reason="Late 401 arrived after session revocation for user=usr_89a21f"
+
+
+================================================================================
+INCIDENT 2: Refresh Timeout + Unbounded Retry Triggering Rotation Mismatch
+Date: 2026-11-19T09:04:51Z | User: usr_41c09d | Session: sess_8a55d1 | Token Family: fam_9b14c3
+================================================================================
+
+2026-11-19T09:04:51.010Z INFO  [web-client]   req_id=req_208 method=GET path=/api/v1/billing/invoices auth="Bearer=tok_gen_09" client_ip=[REDACTED]
+2026-11-19T09:04:51.042Z WARN  [api-gateway]  req_id=req_208 status=401 reason="token_expired" Bearer=tok_gen_09 user=usr_41c09d
+2026-11-19T09:04:51.044Z INFO  [auth-client]  interceptor=AuthInterceptor caught_status=401 trigger_req=req_208 action="refreshToken()" attempt=1 refresh_token=rt_gen_09
+
+2026-11-19T09:04:51.065Z INFO  [oauth-server] grant_type=refresh_token call_id=ref_21 trigger_req=req_208 user=usr_41c09d family=fam_9b14c3 refresh_token=rt_gen_09 status=200 rotated_to=rt_gen_10 access_token=tok_gen_10 detail="Upstream token store write took 5340ms; response sent after client deadline"
+2026-11-19T09:04:56.044Z ERROR [auth-client]  call_id=ref_21 trigger_req=req_208 error="client_timeout" elapsed_ms=5000 refresh_token=rt_gen_09 detail="Client timed out after 5000ms waiting for refresh response"
+
+2026-11-19T09:04:56.046Z WARN  [auth-client]  operator="retry(1)" trigger_req=req_208 action="automatic_retry" attempt=2 refresh_token=rt_gen_09 detail="Retrying refreshToken() with same single-use refresh_token=rt_gen_09"
+2026-11-19T09:04:56.071Z ERROR [oauth-server] grant_type=refresh_token call_id=ref_22 trigger_req=req_208 user=usr_41c09d family=fam_9b14c3 refresh_token=rt_gen_09 status=400 error="invalid_grant: refresh_token_already_rotated" detail="refresh_token=rt_gen_09 was already rotated to rt_gen_10; revoking family fam_9b14c3"
+2026-11-19T09:04:56.073Z ERROR [auth-client]  call_id=ref_22 status=400 error="invalid_grant: refresh_token_already_rotated" action="signOut()" user=usr_41c09d reason="refresh_retry_rejected_after_timeout"

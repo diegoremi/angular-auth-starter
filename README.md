@@ -8,6 +8,7 @@ Minimal Angular 18 + RxJS 7 + TypeScript + Jest starter project reproducing an O
 angular-auth-starter/
 ├── jest.config.js
 ├── package.json
+├── refresh-race-incidents.log
 ├── tsconfig.json
 └── src/
     └── app/
