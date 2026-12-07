@@ -31,10 +31,6 @@ export class AuthInterceptor implements HttpInterceptor {
     );
   }
 
-  /**
-   * BUG: Every 401 independently calls `refreshToken()` without single-flight
-   * coordination or checking whether `failedToken` was already replaced.
-   */
   private handleUnauthorized(
     req: HttpRequest<unknown>,
     next: HttpHandler,

@@ -149,8 +149,27 @@ function createAuthFixture(
       refreshMode = mode;
     },
     startRequest,
-    wait: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
   };
+}
+
+async function settleBurst(
+  fixture: ReturnType<typeof createAuthFixture>,
+  count: number,
+  advanceMs: number
+) {
+  jest.useFakeTimers();
+  try {
+    const requests = Array.from(
+      { length: count },
+      (_, i) => fixture.startRequest(`/api/v1/item-${i}`)
+    );
+    requests.forEach((request) => request.respond401());
+    const results = Promise.allSettled(requests.map((request) => request.promise));
+    await jest.advanceTimersByTimeAsync(advanceMs);
+    return await results;
+  } finally {
+    jest.useRealTimers();
+  }
 }
 
 describe('AuthInterceptor', () => {
@@ -178,8 +197,8 @@ describe('AuthInterceptor', () => {
     r2.respond401();
     r3.respond401();
 
-    // Late 401 arriving after refresh rotation / revocation
-    await fixture.wait(30);
+    // Late 401 arriving after the first request finishes
+    await Promise.allSettled([r1.promise]);
     r4.respond401();
 
     const results = await Promise.allSettled([r1.promise, r2.promise, r3.promise, r4.promise]);
