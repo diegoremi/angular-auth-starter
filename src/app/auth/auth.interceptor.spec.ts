@@ -6,9 +6,9 @@ import {
   HttpRequest,
   HttpResponse,
 } from '@angular/common/http';
-import { defer, firstValueFrom, of, switchMap, throwError, timer } from 'rxjs';
-import { TokenPair } from './auth.models';
+import { Subject, defer, firstValueFrom, of, switchMap, throwError, timer } from 'rxjs';
 import { AuthInterceptor } from './auth.interceptor';
+import { TokenPair } from './auth.models';
 import { AuthService } from './auth.service';
 
 interface RefreshRequestBody {
@@ -16,136 +16,178 @@ interface RefreshRequestBody {
   refresh_token: string;
 }
 
-describe('AuthInterceptor', () => {
-  it('attaches the in-memory Bearer token to outgoing requests', async () => {
-    const mockHttp = {
-      post: jest.fn(),
-    } as unknown as HttpClient;
+type RefreshMode =
+  | { kind: 'success'; delayMs?: number }
+  | { kind: 'reject'; status?: number; error?: unknown; delayMs?: number }
+  | { kind: 'late'; delayMs: number; rotatedOnServer?: boolean };
 
-    const authService = new AuthService(mockHttp);
-    authService.setTokens({
-      accessToken: 'tok_gen_01',
-      refreshToken: 'rt_gen_01',
+interface ControlledRequest {
+  promise: Promise<HttpEvent<unknown>>;
+  respond200: (body?: unknown) => void;
+  respond401: () => void;
+  authHeader: () => string | null;
+}
+
+function createAuthFixture(
+  initialTokens: TokenPair = { accessToken: 'tok_gen_01', refreshToken: 'rt_gen_01' }
+) {
+  let generation = 1;
+  let serverAccessToken = initialTokens.accessToken;
+  let serverRefreshToken: string | null = initialTokens.refreshToken;
+  let familyRevoked = false;
+  let refreshMode: RefreshMode = { kind: 'success', delayMs: 10 };
+  const refreshCalls: string[] = [];
+
+  const rotateServerTokens = (): TokenPair => {
+    generation += 1;
+    const suffix = String(generation).padStart(2, '0');
+    serverAccessToken = `tok_gen_${suffix}`;
+    serverRefreshToken = `rt_gen_${suffix}`;
+    return {
+      accessToken: serverAccessToken,
+      refreshToken: serverRefreshToken,
+    };
+  };
+
+  const formatRevokedError = () =>
+    new HttpErrorResponse({
+      status: 400,
+      statusText: 'Bad Request',
+      error: { error: 'invalid_grant', error_description: 'token_family_revoked' },
     });
 
-    const interceptor = new AuthInterceptor(authService);
-    const capturedRequests: HttpRequest<unknown>[] = [];
+  const mockHttp = {
+    post: jest.fn((_url: string, body: RefreshRequestBody) =>
+      defer(() => {
+        refreshCalls.push(body.refresh_token);
 
-    const nextHandler: HttpHandler = {
+        if (refreshMode.kind === 'reject') {
+          const delayMs = refreshMode.delayMs ?? 0;
+          const error = new HttpErrorResponse({
+            status: refreshMode.status ?? 400,
+            statusText: 'Bad Request',
+            error: refreshMode.error ?? { error: 'invalid_grant' },
+          });
+          return timer(delayMs).pipe(switchMap(() => throwError(() => error)));
+        }
+
+        if (familyRevoked || body.refresh_token !== serverRefreshToken) {
+          familyRevoked = true;
+          serverRefreshToken = null;
+          const delayMs = refreshMode.delayMs ?? 10;
+          return timer(delayMs).pipe(switchMap(() => throwError(() => formatRevokedError())));
+        }
+
+        if (refreshMode.kind === 'late') {
+          const rotated =
+            refreshMode.rotatedOnServer !== false ? rotateServerTokens() : null;
+          return timer(refreshMode.delayMs).pipe(
+            switchMap(() => of(rotated ?? rotateServerTokens()))
+          );
+        }
+
+        const rotatedPair = rotateServerTokens();
+        const delayMs = refreshMode.delayMs ?? 10;
+        return timer(delayMs).pipe(switchMap(() => of(rotatedPair)));
+      })
+    ),
+  } as unknown as HttpClient;
+
+  const authService = new AuthService(mockHttp);
+  authService.setTokens(initialTokens);
+  const interceptor = new AuthInterceptor(authService);
+
+  const startRequest = (path: string): ControlledRequest => {
+    const subject = new Subject<HttpEvent<unknown>>();
+    let attempts = 0;
+    let lastRequest: HttpRequest<unknown> | null = null;
+
+    const handler: HttpHandler = {
       handle: (req: HttpRequest<unknown>) => {
-        capturedRequests.push(req);
-        return of(new HttpResponse({ status: 200, body: { ok: true } }));
+        attempts += 1;
+        lastRequest = req;
+
+        if (attempts === 1) {
+          return subject.asObservable();
+        }
+
+        if (familyRevoked || req.headers.get('Authorization') !== `Bearer ${serverAccessToken}`) {
+          return throwError(
+            () => new HttpErrorResponse({ status: 401, statusText: 'Unauthorized' })
+          );
+        }
+
+        return of(new HttpResponse({ status: 200, body: { path: req.url } }));
       },
     };
 
-    const request = new HttpRequest('GET', '/api/v1/profile');
-    const event = await firstValueFrom(interceptor.intercept(request, nextHandler));
+    const promise = firstValueFrom(interceptor.intercept(new HttpRequest('GET', path), handler));
+    // Prevent Node/Jest unhandledRejection warnings when 401s reject before Promise.allSettled.
+    promise.catch(() => undefined);
 
+    return {
+      promise,
+      respond200: (body: unknown = { path }) => {
+        subject.next(new HttpResponse({ status: 200, body }));
+        subject.complete();
+      },
+      respond401: () => {
+        subject.error(new HttpErrorResponse({ status: 401, statusText: 'Unauthorized' }));
+      },
+      authHeader: () => lastRequest?.headers.get('Authorization') ?? null,
+    };
+  };
+
+  return {
+    authService,
+    interceptor,
+    refreshCalls,
+    get familyRevoked(): boolean {
+      return familyRevoked;
+    },
+    setRefreshMode: (mode: RefreshMode): void => {
+      refreshMode = mode;
+    },
+    startRequest,
+    wait: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
+  };
+}
+
+describe('AuthInterceptor', () => {
+  it('attaches the in-memory Bearer token to outgoing requests', async () => {
+    const fixture = createAuthFixture();
+
+    const req = fixture.startRequest('/api/v1/profile');
+    req.respond200({ ok: true });
+
+    const event = await req.promise;
     expect(event).toBeInstanceOf(HttpResponse);
-    expect(capturedRequests).toHaveLength(1);
-    expect(capturedRequests[0].headers.get('Authorization')).toBe('Bearer tok_gen_01');
+    expect(req.authHeader()).toBe('Bearer tok_gen_01');
   });
 
   it('reproduces concurrent 401 refresh race causing token family revocation and unexpected sign-out', async () => {
-    let validRefreshToken: string | null = 'rt_gen_01';
-    let currentServerAccessToken = 'tok_gen_01';
-    let familyRevoked = false;
-    const refreshCalls: string[] = [];
+    const fixture = createAuthFixture();
 
-    const mockHttp = {
-      post: jest.fn((_url: string, body: RefreshRequestBody) =>
-        defer(() => {
-          refreshCalls.push(body.refresh_token);
+    const r1 = fixture.startRequest('/api/v1/profile');
+    const r2 = fixture.startRequest('/api/v1/workspace/settings');
+    const r3 = fixture.startRequest('/api/v1/notifications');
+    const r4 = fixture.startRequest('/api/v1/analytics/overview');
 
-          if (familyRevoked || body.refresh_token !== validRefreshToken) {
-            familyRevoked = true;
-            validRefreshToken = null;
-            return timer(15).pipe(
-              switchMap(() =>
-                throwError(
-                  () =>
-                    new HttpErrorResponse({
-                      status: 400,
-                      statusText: 'Bad Request',
-                      error: {
-                        error: 'invalid_grant',
-                        error_description: 'token_family_revoked',
-                      },
-                    })
-                )
-              )
-            );
-          }
+    // Overlapping 401s while the first refresh is still in flight
+    r1.respond401();
+    r2.respond401();
+    r3.respond401();
 
-          // Strict single-use rotation: consume rt_gen_01 and rotate immediately
-          validRefreshToken = 'rt_gen_02';
-          currentServerAccessToken = 'tok_gen_02';
-          const rotatedPair: TokenPair = {
-            accessToken: 'tok_gen_02',
-            refreshToken: 'rt_gen_02',
-          };
+    // Late 401 arriving after refresh rotation / revocation
+    await fixture.wait(30);
+    r4.respond401();
 
-          return timer(15).pipe(switchMap(() => of(rotatedPair)));
-        })
-      ),
-    } as unknown as HttpClient;
+    const results = await Promise.allSettled([r1.promise, r2.promise, r3.promise, r4.promise]);
 
-    const authService = new AuthService(mockHttp);
-    authService.setTokens({
-      accessToken: 'tok_gen_01',
-      refreshToken: 'rt_gen_01',
-    });
-
-    const interceptor = new AuthInterceptor(authService);
-
-    // Simulate 5 concurrent GET requests (req_101..req_105) where req_104's 401 arrives late
-    const endpoints = [
-      { path: '/api/v1/profile', delayMs: 5 },
-      { path: '/api/v1/workspace/settings', delayMs: 6 },
-      { path: '/api/v1/notifications', delayMs: 7 },
-      { path: '/api/v1/analytics/overview', delayMs: 45 }, // late 401 (req_104)
-      { path: '/api/v1/projects/recent', delayMs: 8 },
-    ];
-
-    const apiHandler: HttpHandler = {
-      handle: (req: HttpRequest<unknown>) => {
-        const endpoint = endpoints.find((item) => item.path === req.url);
-        const delayMs = endpoint ? endpoint.delayMs : 5;
-        const authHeader = req.headers.get('Authorization');
-
-        return timer(delayMs).pipe(
-          switchMap((): ReturnType<HttpHandler['handle']> => {
-            if (familyRevoked || authHeader !== `Bearer ${currentServerAccessToken}`) {
-              return throwError(
-                () =>
-                  new HttpErrorResponse({
-                    status: 401,
-                    statusText: 'Unauthorized',
-                  })
-              );
-            }
-
-            return of(new HttpResponse({ status: 200, body: { path: req.url } }));
-          })
-        );
-      },
-    };
-
-    // Advance server access token to simulate tok_gen_01 having just expired
-    currentServerAccessToken = 'tok_gen_02';
-
-    const requests: Promise<HttpEvent<unknown>>[] = endpoints.map(({ path }) =>
-      firstValueFrom(interceptor.intercept(new HttpRequest('GET', path), apiHandler))
-    );
-
-    const results = await Promise.allSettled(requests);
-
-    // Baseline reproduction assertions:
-    // Fails today because every 401 independently triggers refreshToken() and retry(1),
-    // replaying rt_gen_01, revoking the token family, and unexpectedly signing out the user.
-    expect(refreshCalls.length).toBe(1);
-    expect(familyRevoked).toBe(false);
-    expect(authService.getSessionState().isAuthenticated).toBe(true);
+    // Baseline reproduction: fails today because multiple HTTP refresh calls are sent
+    expect(fixture.refreshCalls).toHaveLength(1);
+    expect(fixture.familyRevoked).toBe(false);
+    expect(fixture.authService.getSessionState().isAuthenticated).toBe(true);
     expect(results.every((result) => result.status === 'fulfilled')).toBe(true);
   });
 });

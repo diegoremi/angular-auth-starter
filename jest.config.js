@@ -4,6 +4,7 @@ module.exports = {
   testEnvironment: 'node',
   roots: ['<rootDir>/src'],
   testMatch: ['**/*.spec.ts'],
+  setupFiles: ['@angular/compiler'],
   transform: {
     '^.+\\.(ts|mjs|js)$': [
       'ts-jest',

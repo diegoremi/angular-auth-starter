@@ -49,9 +49,9 @@ export class AuthService {
   /**
    * Exchanges the current refresh token for a new token pair.
    *
-   * BUG: Uses `retry(1)` without timeout protection or single-flight coordination.
-   * Under strict single-use refresh token rotation, retrying after a client timeout
-   * or transient error replays an already-consumed refresh token and revokes the family.
+   * BUG: Uses `retry(1)` without timeout protection. Under strict single-use
+   * rotation, retrying after a client timeout or transient failure replays an
+   * already-rotated refresh token and triggers family revocation.
    */
   refreshToken(): Observable<TokenPair> {
     const currentRefreshToken = this.getRefreshToken();
@@ -60,18 +60,20 @@ export class AuthService {
       return throwError(() => new Error('No refresh token available in memory.'));
     }
 
-    return this.http
-      .post<TokenPair>('/oauth/token', {
-        grant_type: 'refresh_token',
-        refresh_token: currentRefreshToken,
+    return this.postRefreshGrant(currentRefreshToken).pipe(
+      retry(1),
+      tap((tokens) => this.setTokens(tokens)),
+      catchError((error: unknown) => {
+        this.signOut('refresh_failed');
+        return throwError(() => error);
       })
-      .pipe(
-        retry(1),
-        tap((tokens) => this.setTokens(tokens)),
-        catchError((error: unknown) => {
-          this.signOut('refresh_failed');
-          return throwError(() => error);
-        })
-      );
+    );
+  }
+
+  private postRefreshGrant(refreshToken: string): Observable<TokenPair> {
+    return this.http.post<TokenPair>('/oauth/token', {
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+    });
   }
 }
